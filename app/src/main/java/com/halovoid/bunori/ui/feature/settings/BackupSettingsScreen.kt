@@ -9,6 +9,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.DataObject
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.*
@@ -108,6 +112,9 @@ fun BackupSettingsScreen(
                     activeDialog = BackupDialogState.RestartDialog
                 }
                 is BackupEvent.RestoreFailure -> {
+                    Toast.makeText(context, event.message, Toast.LENGTH_LONG).show()
+                }
+                is BackupEvent.Message -> {
                     Toast.makeText(context, event.message, Toast.LENGTH_LONG).show()
                 }
             }
