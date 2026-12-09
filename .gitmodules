@@ -1,0 +1,3 @@
+[submodule "app/src/main/cpp/wamr"]
+	path = app/src/main/cpp/wamr
+	url = https://github.com/bytecodealliance/wasm-micro-runtime.git
