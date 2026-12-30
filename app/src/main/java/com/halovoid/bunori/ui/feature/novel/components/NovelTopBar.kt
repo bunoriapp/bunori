@@ -25,7 +25,6 @@ fun NovelTopBar(
     showTitle: Boolean,
     isActivityRunning: Boolean = false,
     onBack: () -> Unit,
-    onJumpToChapterClick: () -> Unit,
     onFilterClick: () -> Unit,
     isFilterActive: Boolean,
     onSourceFilterClick: () -> Unit,
@@ -80,14 +79,6 @@ fun NovelTopBar(
 
             if (isActivityRunning) {
                 AsymptoticProgressRing()
-            }
-
-            IconButton(onClick = onJumpToChapterClick) {
-                Icon(
-                    imageVector = Icons.Default.Tag,
-                    contentDescription = "Jump to Chapter",
-                    tint = PrimaryText
-                )
             }
 
             IconButton(

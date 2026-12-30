@@ -24,11 +24,11 @@ class NovelMetadataHandler(
 
     override suspend fun handle(task: TaskEntity): JobResult {
         val metadata = task.parsedMetadata
-        val crawlerName = metadata.crawlerName
-            ?: return JobResult.Failure(Exception("No Crawler Provided"))
+        val crawlerName = metadata.crawlerName?.takeIf { it.isNotBlank() }
+            ?: return JobResult.Failure(Exception("No Crawler Provided"), isRecoverable = false)
 
         val crawler = crawlerFactory.getCrawler(crawlerName)
-            ?: return JobResult.Failure(Exception("No Crawler Found for name: $crawlerName"))
+            ?: return JobResult.Failure(Exception("Extension not installed: $crawlerName"), isRecoverable = false)
 
         return try {
             android.util.Log.i("NovelMetadataHandler", "Fetching details for ${task.novelUrl} using crawler $crawlerName")

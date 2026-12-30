@@ -4,68 +4,32 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.util.Log
 import com.halovoid.bunori.data.db.AppDatabase
-import com.halovoid.bunori.data.db.dao.ChapterDao
 import com.halovoid.bunori.data.db.dao.DownloadDao
-import com.halovoid.bunori.data.db.dao.NovelDao
 import com.halovoid.bunori.data.db.entities.DownloadEntity
+import com.halovoid.bunori.data.repository.StorageFileInfo
 import com.halovoid.bunori.data.repository.StorageRepository
-import com.halovoid.bunori.data.repository.StorageTree
 import com.halovoid.bunori.data.scheduler.jobs.MaintenanceActivity
 import com.halovoid.bunori.data.scheduler.jobs.MaintenanceScheduler
 import com.halovoid.bunori.domain.models.Chapter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
 /*
-How metadata is stored:
+Indexing hierarchy (one-way):
+  1. Chapter .html.gz header (<!--bunori:{...}-->) -> self-describing source of truth
+  2. novels/<folder>/metadata.json               -> fast per-novel manifest cache
+  3. Room `downloads` table                        -> runtime queryable index
 
-root metadata (novels/metadata.json):
-{
-    "version": 1,
-    "novels": [
-        {
-            "url": "some url",
-            "name": "some name",
-            "file": "novels/location"
-        }
-    ]
-}
-
-novel level metadata (novels/<folder>/metadata.json):
-{
-    "name": "novel name",
-    "url": "novel url",
-    "chapter_cnt": 12,
-    "chapters": [
-        {
-            "index": 1,
-            "url": "chapter url",
-            "loc": "novels/folder/chapters/file.html.gz",
-            "title": "Chapter 1",
-            "source": "bext.novelarchive"
-        }
-    ]
-}
+No global novels/metadata.json is required: operations list novels/ directly.
 */
-
-@Serializable
-data class RootMetadata(
-    val version: Int = 1,
-    val novels: List<RootNovelEntry> = emptyList()
-)
-
-@Serializable
-data class RootNovelEntry(
-    val url: String = "",
-    val name: String = "",
-    val file: String = ""
-)
 
 @Serializable
 data class NovelMetadata(
@@ -84,22 +48,34 @@ data class ChapterMetadata(
     val source: String = "Not Provided"
 )
 
+data class RebuildResult(
+    val novels: Int,
+    val chapters: Int,
+    val skipped: Int
+)
+
+private data class ResolvedChapterFile(
+    val fileInfo: StorageFileInfo,
+    val relPath: String,
+    val metadata: ChapterMetadata,
+    val needsHeaderStamp: Boolean
+)
+
 class StorageIndexManager private constructor(
     private val context: Context,
     private val storRepo: StorageRepository = StorageRepository.getInstance(context),
     private val downloadDao: DownloadDao = AppDatabase.getDatabase(context).downloadDao()
 ) {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        prettyPrint = true
-        encodeDefaults = true
-        coerceInputValues = true
-    }
+    private val folderLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun folderLock(folderName: String): Mutex =
+        folderLocks.computeIfAbsent(folderName) { Mutex() }
 
     @SuppressLint("StaticFieldLeak")
     companion object {
-        private const val ROOT_METADATA_PATH = "novels/metadata.json"
+        private const val TAG = "StorageIndexManager"
         private const val ROOT_NOVELS_DIR = "novels"
+        private const val MANIFEST_NAME = "metadata.json"
 
         @SuppressLint("StaticFieldLeak")
         @Volatile
@@ -122,11 +98,9 @@ class StorageIndexManager private constructor(
         val uri = storRepo.relativeToUri(path) ?: return@withContext null
         try {
             val stream = storRepo.openInputStream(uri) ?: return@withContext null
-            stream.bufferedReader(Charsets.UTF_8).use { reader ->
-                reader.readText()
-            }
+            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } catch (e: Exception) {
-            Log.e("StorageIndexManager", "Failed to read $path", e)
+            Log.e(TAG, "Failed to read $path", e)
             null
         }
     }
@@ -141,10 +115,9 @@ class StorageIndexManager private constructor(
             val parentPath = path.substringBeforeLast('/', "")
             val fileName = path.substringAfterLast('/')
             val parentUri = storRepo.ensureDirectory(parentPath) ?: return@withContext false
-            val created = storRepo.createFile(parentUri, fileName, "application/json", bytes)
-            created != null
+            storRepo.createFile(parentUri, fileName, "application/json", bytes) != null
         } catch (e: Exception) {
-            Log.e("StorageIndexManager", "Failed to save $path", e)
+            Log.e(TAG, "Failed to save $path", e)
             false
         }
     }
@@ -154,121 +127,170 @@ class StorageIndexManager private constructor(
         saveReg("$path.bak", content)
     }
 
+    /**
+     * Rebuilds per-novel metadata.json manifests from chapter file headers,
+     * falling back to existing manifests and exact-path DB entries for legacy
+     * headerless files. Does not drop folders when the DB is empty.
+     */
     suspend fun forceRebuildIndex(
         onProgress: (current: Int, total: Int, name: String) -> Unit = { _, _, _ -> }
-    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    ): RebuildResult = withContext(Dispatchers.IO) {
         if (!MaintenanceScheduler.acquire(MaintenanceActivity.INDEXING)) {
-            return@withContext Pair(0, 0)
+            return@withContext RebuildResult(0, 0, 0)
         }
         try {
-            val novelTree = storRepo.tree(storRepo.relativeToUri("novels"))
-            if (novelTree === null) return@withContext Pair(0, 0)
-            val rootMeta: MutableList<RootNovelEntry> = mutableListOf()
-            val downloads = downloadDao.getAllDownloads()
-            val novelFolders = novelTree.children.filter { it.isDirectory }
+            val novelsUri = storRepo.relativeToUri(ROOT_NOVELS_DIR)
+                ?: return@withContext RebuildResult(0, 0, 0)
+            val novelFolders = storRepo.listChildren(novelsUri).filter { it.isDirectory }
             val totalFolders = novelFolders.size
 
-            for ((foldIdx, item) in novelFolders.withIndex()) {
-                val folderName = item.info.name
+            // Exact path map for legacy headerless files (O(1), zero cross-novel collisions)
+            val downloadsByLoc = downloadDao.getAllDownloads()
+                .associateBy { it.fileLocation.trimStart('/') }
 
-                val chapterTree = item.children.find { it.name == "chapters" && it.isDirectory }
-                if (chapterTree === null) continue
+            var skippedFiles = 0
 
-                val entry = downloads.find { it.fileLocation.contains(folderName) }
-                // if there is no entry regarding the same the header can never be rebuilt for the directory
-                if (entry === null) continue
-                var novelMeta = NovelMetadata(
-                    url = entry.novelUrl,
-                    name = entry.novelTitle,
-                    chapterCnt = 0,
-                    chapters = emptyList()
-                )
-                rootMeta.add(
-                    element = RootNovelEntry(
-                        url = novelMeta.url,
-                        name = novelMeta.name,
-                        file = "novels/$folderName"
-                    )
-                )
+            for ((foldIdx, folder) in novelFolders.withIndex()) {
+                val folderName = folder.name
+                folderLock(folderName).withLock {
+                    val chaptersDir = storRepo.listChildren(folder.uri)
+                        .find { it.isDirectory && it.name == "chapters" }
+                        ?: return@withLock
 
-                val chapterFiles = chapterTree.children.filter { !it.isDirectory && it.name.endsWith(".gz") }
-                val totalChapterDocs = chapterFiles.size
+                    val chapterFiles = storRepo.listChildren(chaptersDir.uri)
+                        .filter { !it.isDirectory && it.name.endsWith(".gz") }
+                    if (chapterFiles.isEmpty()) return@withLock
 
-                for ((chIdx, chapter) in chapterFiles.withIndex()) {
-                    val chapterFile = chapter.info.name
-                    if (chIdx % 5 == 0 || chIdx == totalChapterDocs - 1) {
-                        onProgress(foldIdx + 1, totalFolders, "${novelMeta.name} (${chIdx + 1}/$totalChapterDocs)")
-                    }
+                    val manifestPath = "$ROOT_NOVELS_DIR/$folderName/$MANIFEST_NAME"
+                    val existingManifest = readManifest(manifestPath)
+                    val existingByLoc = existingManifest?.chapters
+                        ?.associateBy { it.loc.trimStart('/') }
+                        .orEmpty()
 
-                    val stream = storRepo.openInputStream(chapter.uri) ?: continue
-                    val readResult = try {
-                        stream.use { raw ->
-                            GZIPInputStream(raw).bufferedReader(Charsets.UTF_8).use { it.readLine() }
+                    val resolved = mutableListOf<ResolvedChapterFile>()
+                    val headerNovelUrls = mutableListOf<String>()
+                    val headerNovelTitles = mutableListOf<String>()
+                    val dbNovelUrls = mutableListOf<String>()
+                    val dbNovelTitles = mutableListOf<String>()
+                    var folderUnresolved = 0
+
+                    for ((chIdx, chapterFile) in chapterFiles.withIndex()) {
+                        val relPath = "$ROOT_NOVELS_DIR/$folderName/chapters/${chapterFile.name}"
+                        if (chIdx % 5 == 0 || chIdx == chapterFiles.lastIndex) {
+                            val label = existingManifest?.name?.ifBlank { folderName } ?: folderName
+                            onProgress(foldIdx + 1, totalFolders, "$label (${chIdx + 1}/${chapterFiles.size})")
                         }
-                    } catch (_: Exception) {
-                        null
-                    }
-                    var line = readResult?.trim() ?: ""
 
-                    val prefix = "<!--bunori:"
-                    val suffix = "-->"
-                    if (!line.startsWith(prefix) || !line.endsWith(suffix)) {
-                        // case where header is missing from the file and header is inserted back into the file
-                        val dlEntry = downloads.find { it.fileLocation.contains(chapterFile) }
-                        if (dlEntry === null) {
+                        val header = readFirstLineGzip(chapterFile.uri)?.let { decodeChapterHeader(it) }
+                        if (header != null) {
+                            if (header.novelUrl.isNotBlank()) headerNovelUrls.add(header.novelUrl)
+                            if (header.novelTitle.isNotBlank()) headerNovelTitles.add(header.novelTitle)
+                            resolved.add(
+                                ResolvedChapterFile(
+                                    fileInfo = chapterFile,
+                                    relPath = relPath,
+                                    metadata = ChapterMetadata(
+                                        index = header.index,
+                                        url = header.url,
+                                        loc = relPath,
+                                        title = header.title,
+                                        source = header.source
+                                    ),
+                                    needsHeaderStamp = false
+                                )
+                            )
                             continue
                         }
-                        val headerData = ChapterMetadata(
-                            url = dlEntry.chapterUrl,
-                            index = dlEntry.chapterIndex,
-                            title = dlEntry.chapterTitle,
-                            source = dlEntry.scanlationSource,
-                            loc = "novels/$folderName/chapters/$chapterFile"
-                        )
-                        val contentStream = storRepo.openInputStream(chapter.info.uri) ?: continue
-                        val content = try {
-                            contentStream.use { s ->
-                                GZIPInputStream(s).bufferedReader(Charsets.UTF_8).use { it.readText() }
-                            }
-                        } catch (_: Exception) {
-                            null
-                        } ?: continue
 
-                        val header = "<!--bunori:${json.encodeToString(headerData)}-->\n"
-                        val byteOutput = ByteArrayOutputStream()
-                        GZIPOutputStream(byteOutput).use { gz -> gz.write((header + content).toByteArray(Charsets.UTF_8)) }
-                        line = header.trim() // trim remove the \n from the line
-                        storRepo.write(chapter.uri, byteOutput.toByteArray())
+                        val existingEntry = existingByLoc[relPath]?.takeIf { it.url.isNotBlank() }
+                        if (existingEntry != null) {
+                            resolved.add(
+                                ResolvedChapterFile(
+                                    fileInfo = chapterFile,
+                                    relPath = relPath,
+                                    metadata = existingEntry.copy(loc = relPath),
+                                    needsHeaderStamp = true
+                                )
+                            )
+                            continue
+                        }
+
+                        val dbEntry = downloadsByLoc[relPath]
+                        if (dbEntry != null && dbEntry.chapterUrl.isNotBlank()) {
+                            if (dbEntry.novelUrl.isNotBlank()) dbNovelUrls.add(dbEntry.novelUrl)
+                            if (dbEntry.novelTitle.isNotBlank()) dbNovelTitles.add(dbEntry.novelTitle)
+                            resolved.add(
+                                ResolvedChapterFile(
+                                    fileInfo = chapterFile,
+                                    relPath = relPath,
+                                    metadata = ChapterMetadata(
+                                        index = dbEntry.chapterIndex,
+                                        url = dbEntry.chapterUrl,
+                                        loc = relPath,
+                                        title = dbEntry.chapterTitle,
+                                        source = dbEntry.scanlationSource.ifBlank { "Not Provided" }
+                                    ),
+                                    needsHeaderStamp = true
+                                )
+                            )
+                            continue
+                        }
+
+                        folderUnresolved++
                     }
-                    val jsonString = line.removePrefix(prefix).removeSuffix(suffix)
-                    val headerData = try {
-                        json.decodeFromString<ChapterMetadata>(jsonString).copy(
-                            loc = "novels/$folderName/chapters/$chapterFile" // in case the chapter file is changed this updates the loc so that reindexing can work properly
+
+                    val novelUrl = mostFrequent(headerNovelUrls)
+                        ?: existingManifest?.url?.takeIf { it.isNotBlank() }
+                        ?: mostFrequent(dbNovelUrls)
+
+                    if (novelUrl.isNullOrBlank()) {
+                        // Never wipe an existing manifest or guess identity from another novel
+                        skippedFiles += chapterFiles.size
+                        return@withLock
+                    }
+
+                    skippedFiles += folderUnresolved
+                    if (resolved.isEmpty()) return@withLock
+
+                    val novelTitle = mostFrequent(headerNovelTitles)
+                        ?: existingManifest?.name?.takeIf { it.isNotBlank() }
+                        ?: mostFrequent(dbNovelTitles)
+                        ?: folderName
+
+                    // Backfill v2 headers into legacy headerless files so future rebuilds don't need the DB
+                    for (item in resolved) {
+                        if (!item.needsHeaderStamp) continue
+                        val header = ChapterFileHeader(
+                            novelUrl = novelUrl,
+                            novelTitle = novelTitle,
+                            url = item.metadata.url,
+                            index = item.metadata.index,
+                            title = item.metadata.title,
+                            source = item.metadata.source
                         )
-                    } catch (_: Exception) {
-                        null
-                    } ?: continue
+                        stampHeaderIntoFile(item.fileInfo, header)
+                    }
 
-                    novelMeta = novelMeta.copy(
-                        chapterCnt = novelMeta.chapterCnt + 1,
-                        chapters = novelMeta.chapters + headerData
+                    val sortedChapters = resolved.map { it.metadata }
+                        .sortedWith(compareBy({ it.index }, { it.loc }))
+
+                    val novelMeta = NovelMetadata(
+                        name = novelTitle,
+                        url = novelUrl,
+                        chapterCnt = sortedChapters.size,
+                        chapters = sortedChapters
                     )
-                }
 
-                // delete and update the metadata.json
-                storRepo.deleteFile(storRepo.relativeToUri("novels/$folderName/metadata.json"))
-                saveReg("novels/$folderName/metadata.json", json.encodeToString(novelMeta))
+                    createRegBak(manifestPath)
+                    saveReg(manifestPath, PrettyIndexJson.encodeToString(novelMeta))
+                }
             }
 
-            // delete and update the root metdata.json
-            val rootReg = RootMetadata(version = 1, novels = rootMeta)
-            storRepo.deleteFile(storRepo.relativeToUri("novels/metadata.json"))
-            saveReg("novels/metadata.json", json.encodeToString(rootReg))
-
-            return@withContext reIndex()
+            val (novels, chapters) = reIndexInternal(onProgress)
+            RebuildResult(novels = novels, chapters = chapters, skipped = skippedFiles)
         } catch (e: Exception) {
-            Log.e("StorageIndexManager", "Failed to force rebuild index", e)
-            return@withContext Pair(0, 0)
+            Log.e(TAG, "Failed to force rebuild index", e)
+            RebuildResult(0, 0, 0)
         } finally {
             MaintenanceScheduler.release(MaintenanceActivity.INDEXING)
         }
@@ -281,169 +303,116 @@ class StorageIndexManager private constructor(
             return@withContext Pair(0, 0)
         }
         try {
-            val metadata = getReg(ROOT_METADATA_PATH) ?: return@withContext Pair(0, 0)
-            val jmetadata = try {
-                json.decodeFromString<RootMetadata>(metadata)
-            } catch (e: Exception) {
-                return@withContext Pair(0, 0)
-            }
+            val novelsUri = storRepo.relativeToUri(ROOT_NOVELS_DIR)
+                ?: return@withContext Pair(0, 0)
+            val novelFolders = storRepo.listChildren(novelsUri).filter { it.isDirectory }
+            val total = novelFolders.size
 
-            val rootUri = storRepo.relativeToUri(ROOT_NOVELS_DIR)
-            val tree = if (rootUri != null) storRepo.tree(rootUri) else null
-
-            // Collect all existing relative paths into an in-memory set for O(1) existence checks
-            val existingFiles = mutableSetOf<String>()
-            fun collectPaths(node: StorageTree, currentPath: String) {
-                for (child in node.children) {
-                    val childPath = "$currentPath/${child.name}"
-                    if (child.isDirectory) {
-                        collectPaths(child, childPath)
-                    } else {
-                        existingFiles.add(childPath)
-                    }
-                }
-            }
-            if (tree != null) {
-                collectPaths(tree, ROOT_NOVELS_DIR)
-            }
-
-            var failLocs = 0
             var succLocs = 0
-            val total = jmetadata.novels.size
+            var failLocs = 0
 
-            for (idx in 0 until jmetadata.novels.size) {
-                val novel = jmetadata.novels[idx]
-                val index = "${novel.file}/metadata.json"
-                val content = getReg(index)
-                if (content == null) {
-                    failLocs++
-                    continue
-                }
-                val jcontent = try {
-                    json.decodeFromString<NovelMetadata>(content)
-                } catch (_: Exception) {
-                    failLocs++
+            for ((idx, folder) in novelFolders.withIndex()) {
+                val manifestPath = "$ROOT_NOVELS_DIR/${folder.name}/$MANIFEST_NAME"
+                val manifest = readManifest(manifestPath)
+                if (manifest == null) {
+                    onProgress(idx + 1, total, "${folder.name}: $succLocs found, $failLocs missing")
                     continue
                 }
 
-                for (chapter in jcontent.chapters) {
-                    val exists = if (tree != null) {
-                        chapter.loc in existingFiles
-                    } else {
-                        val fileUri = storRepo.relativeToUri(chapter.loc)
-                        fileUri != null && storRepo.exists(fileUri)
-                    }
-
-                    if (exists) {
-                        succLocs++
-                    } else {
-                        failLocs++
-                    }
+                val chaptersDir = storRepo.listChildren(folder.uri)
+                    .find { it.isDirectory && it.name == "chapters" }
+                val existingChapterNames = if (chaptersDir != null) {
+                    storRepo.listChildren(chaptersDir.uri)
+                        .filter { !it.isDirectory }
+                        .mapTo(HashSet()) { it.name }
+                } else {
+                    emptySet()
                 }
-                onProgress(idx + 1, total, "${novel.name}: $succLocs found, $failLocs missing")
+
+                val expectedPrefix = "$ROOT_NOVELS_DIR/${folder.name}/chapters/"
+                for (chapter in manifest.chapters) {
+                    val normLoc = chapter.loc.trimStart('/')
+                    val exists = if (normLoc.startsWith(expectedPrefix)) {
+                        normLoc.removePrefix(expectedPrefix) in existingChapterNames
+                    } else {
+                        val uri = storRepo.relativeToUri(normLoc)
+                        uri != null && storRepo.exists(uri)
+                    }
+                    if (exists) succLocs++ else failLocs++
+                }
+                onProgress(idx + 1, total, "${manifest.name}: $succLocs found, $failLocs missing")
             }
+
             Pair(succLocs, failLocs)
         } finally {
             MaintenanceScheduler.release(MaintenanceActivity.INDEXING)
         }
     }
 
+    /**
+     * Syncs Room downloads table from per-novel metadata.json manifests.
+     * Pass [bypassLock] = true only when caller already holds an exclusive
+     * maintenance lock (e.g. RestoreService holding MaintenanceActivity.RESTORE).
+     */
     suspend fun reIndex(
+        bypassLock: Boolean = false,
         onProgress: (current: Int, total: Int, novelName: String) -> Unit = { _, _, _ -> }
     ): Pair<Int, Int> = withContext(Dispatchers.IO) {
-        val isAlreadyLocked = MaintenanceScheduler.currentActivity.value != MaintenanceActivity.NONE
-        val acquired = if (!isAlreadyLocked) MaintenanceScheduler.acquire(MaintenanceActivity.INDEXING) else true
-        if (!acquired) {
+        if (!bypassLock && !MaintenanceScheduler.acquire(MaintenanceActivity.INDEXING)) {
             return@withContext Pair(0, 0)
         }
         try {
-            val metadata = getReg(ROOT_METADATA_PATH) ?: return@withContext Pair(0, 0)
-            val jmetadata = try {
-                json.decodeFromString<RootMetadata>(metadata)
-            } catch (e: Exception) {
-                return@withContext Pair(0, 0)
-            }
-
-            var totalNovels = 0
-            var totalChapters = 0
-            val total = jmetadata.novels.size
-            val validNovels = mutableListOf<RootNovelEntry>()
-            val validChapterLocations = mutableSetOf<String>()
-
-            for (idx in 0 until jmetadata.novels.size) {
-                val novel = jmetadata.novels[idx]
-                val index = "${novel.file}/metadata.json"
-                val content = getReg(index)
-                if (content == null) {
-                    continue
-                }
-                val jcontent = try {
-                    json.decodeFromString<NovelMetadata>(content)
-                } catch (_: Exception) {
-                    continue
-                }
-
-                validNovels.add(novel)
-
-                val novelUrl = if (jcontent.url.isNotBlank()) jcontent.url else novel.url
-                val novelName = if (jcontent.name.isNotBlank()) jcontent.name else novel.name
-                onProgress(idx + 1, total, novelName)
-
-                val downloadEntities = mutableListOf<DownloadEntity>()
-                for (chapter in jcontent.chapters) {
-                    if (chapter.url.isBlank()) continue
-                    validChapterLocations.add(chapter.loc)
-                    downloadEntities.add(
-                        DownloadEntity(
-                            id = 0,
-                            novelUrl = novelUrl,
-                            chapterUrl = chapter.url,
-                            fileLocation = chapter.loc,
-                            chapterIndex = chapter.index,
-                            chapterTitle = if (chapter.title.isNotBlank()) chapter.title else "Chapter ${chapter.index}",
-                            scanlationSource = chapter.source,
-                            novelTitle = novelName,
-                            isCache = false
-                        )
-                    )
-                }
-
-                if (downloadEntities.isNotEmpty()) {
-                    downloadDao.upsertDownloads(downloadEntities)
-                    totalChapters += downloadEntities.size
-                    totalNovels++
-                }
-            }
-
-            if (validNovels.size != jmetadata.novels.size) {
-                saveReg(ROOT_METADATA_PATH, json.encodeToString(RootMetadata(version = jmetadata.version, novels = validNovels)))
-            }
-
-            try {
-                val currentDbDownloads = downloadDao.getAllDownloads()
-                val validNovelUrls = mutableSetOf<String>()
-                for (v in validNovels) {
-                    if (v.url.isNotBlank()) validNovelUrls.add(v.url)
-                }
-
-                for (item in currentDbDownloads) {
-                    if (!item.isCache) {
-                        if (item.novelUrl !in validNovelUrls || item.fileLocation !in validChapterLocations) {
-                            val fileUri = storRepo.relativeToUri(item.fileLocation)
-                            if (fileUri == null || !storRepo.exists(fileUri)) {
-                                downloadDao.deleteDownloadById(item.id)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-
-            Pair(totalNovels, totalChapters)
+            reIndexInternal(onProgress)
         } finally {
-            if (!isAlreadyLocked) {
+            if (!bypassLock) {
                 MaintenanceScheduler.release(MaintenanceActivity.INDEXING)
             }
         }
+    }
+
+    private suspend fun reIndexInternal(
+        onProgress: (current: Int, total: Int, novelName: String) -> Unit = { _, _, _ -> }
+    ): Pair<Int, Int> {
+        val novelsUri = storRepo.relativeToUri(ROOT_NOVELS_DIR) ?: return Pair(0, 0)
+        val novelFolders = storRepo.listChildren(novelsUri).filter { it.isDirectory }
+
+        var totalNovels = 0
+        var totalChapters = 0
+        val total = novelFolders.size
+        val validChapterLocations = HashSet<String>()
+
+        for ((idx, folder) in novelFolders.withIndex()) {
+            val manifest = readManifest("$ROOT_NOVELS_DIR/${folder.name}/$MANIFEST_NAME") ?: continue
+            if (manifest.url.isBlank()) continue
+
+            onProgress(idx + 1, total, manifest.name.ifBlank { folder.name })
+
+            val synced = syncManifestToDb(manifest)
+            if (synced > 0) {
+                for (ch in manifest.chapters) {
+                    if (ch.url.isNotBlank()) validChapterLocations.add(ch.loc.trimStart('/'))
+                }
+                totalChapters += synced
+                totalNovels++
+            }
+        }
+
+        // Remove stale DB entries only when their file genuinely does not exist on storage
+        try {
+            val currentDbDownloads = downloadDao.getAllDownloads()
+            for (item in currentDbDownloads) {
+                if (item.isCache) continue
+                val normLoc = item.fileLocation.trimStart('/')
+                if (normLoc !in validChapterLocations) {
+                    val fileUri = storRepo.relativeToUri(normLoc)
+                    if (fileUri == null || !storRepo.exists(fileUri)) {
+                        downloadDao.deleteDownloadById(item.id)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        return Pair(totalNovels, totalChapters)
     }
 
     suspend fun recordDownload(
@@ -454,121 +423,155 @@ class StorageIndexManager private constructor(
         fileLocation: String
     ) = withContext(Dispatchers.IO) {
         try {
-            val dirName = fileLocation.removePrefix("novels/").substringBefore('/')
+            val normLoc = fileLocation.trimStart('/')
+            val dirName = normLoc.removePrefix("$ROOT_NOVELS_DIR/").substringBefore('/')
             if (dirName.isBlank()) return@withContext
 
-            val path = "novels/$dirName/metadata.json"
-            val existingContent = getReg(path)
+            folderLock(dirName).withLock {
+                val manifestPath = "$ROOT_NOVELS_DIR/$dirName/$MANIFEST_NAME"
+                val existing = readManifest(manifestPath)
+                val chapters = existing?.chapters?.toMutableList() ?: mutableListOf()
 
-            val chapters = mutableListOf<ChapterMetadata>()
-            if (existingContent != null) {
-                try {
-                    val manifest = json.decodeFromString<NovelMetadata>(existingContent)
-                    chapters.addAll(manifest.chapters)
-                } catch (_: Exception) {}
-            }
+                val chapterItem = ChapterMetadata(
+                    index = chapter.index,
+                    url = chapter.url,
+                    loc = normLoc,
+                    title = chapter.title,
+                    source = chapter.scanlationSource.ifBlank { crawlerName }
+                )
 
-            val chapterItem = ChapterMetadata(
-                index = chapter.index,
-                url = chapter.url,
-                loc = fileLocation,
-                title = chapter.title,
-                source = if (chapter.scanlationSource.isNotBlank()) chapter.scanlationSource else crawlerName
-            )
-
-            var foundIndex = -1
-            for (i in 0 until chapters.size) {
-                if (chapters[i].url == chapter.url) {
-                    foundIndex = i
-                    break
+                val existingIdx = chapters.indexOfFirst { it.url == chapter.url || it.loc == normLoc }
+                if (existingIdx >= 0) {
+                    chapters[existingIdx] = chapterItem
+                } else {
+                    chapters.add(chapterItem)
                 }
-            }
 
-            if (foundIndex >= 0) {
-                chapters[foundIndex] = chapterItem
-            } else {
-                chapters.add(chapterItem)
-            }
+                chapters.sortWith(compareBy({ it.index }, { it.loc }))
 
-            val updated = NovelMetadata(
-                name = novelTitle,
-                url = novelUrl,
-                chapterCnt = chapters.size,
-                chapters = chapters
-            )
-            saveReg(path, json.encodeToString(updated))
-
-            val novelsList = mutableListOf<RootNovelEntry>()
-            val rootContent = getReg(ROOT_METADATA_PATH)
-            if (rootContent != null) {
-                try {
-                    val rootMeta = json.decodeFromString<RootMetadata>(rootContent)
-                    novelsList.addAll(rootMeta.novels)
-                } catch (_: Exception) {}
-            }
-
-            var alreadyRegistered = false
-            for (entry in novelsList) {
-                if (entry.file == "novels/$dirName" || entry.url == novelUrl) {
-                    alreadyRegistered = true
-                    break
-                }
-            }
-
-            if (!alreadyRegistered) {
-                novelsList.add(RootNovelEntry(url = novelUrl, name = novelTitle, file = "novels/$dirName"))
-                saveReg(ROOT_METADATA_PATH, json.encodeToString(RootMetadata(version = 1, novels = novelsList)))
+                val updated = NovelMetadata(
+                    name = novelTitle.ifBlank { existing?.name.orEmpty() },
+                    url = novelUrl.ifBlank { existing?.url.orEmpty() },
+                    chapterCnt = chapters.size,
+                    chapters = chapters
+                )
+                saveReg(manifestPath, PrettyIndexJson.encodeToString(updated))
             }
         } catch (e: Exception) {
-            Log.e("StorageIndexManager", "Failed to record download", e)
+            Log.e(TAG, "Failed to record download", e)
+        }
+    }
+
+    suspend fun removeDownload(
+        fileLocation: String,
+        chapterUrl: String
+    ) = withContext(Dispatchers.IO) {
+        try {
+            val normLoc = fileLocation.trimStart('/')
+            val dirName = normLoc.removePrefix("$ROOT_NOVELS_DIR/").substringBefore('/')
+            if (dirName.isBlank()) return@withContext
+
+            folderLock(dirName).withLock {
+                val manifestPath = "$ROOT_NOVELS_DIR/$dirName/$MANIFEST_NAME"
+                val existing = readManifest(manifestPath) ?: return@withLock
+                val filtered = existing.chapters.filterNot {
+                    it.url == chapterUrl || it.loc.trimStart('/') == normLoc
+                }
+                if (filtered.size == existing.chapters.size) return@withLock
+
+                val updated = existing.copy(
+                    chapterCnt = filtered.size,
+                    chapters = filtered
+                )
+                saveReg(manifestPath, PrettyIndexJson.encodeToString(updated))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to remove download from index", e)
         }
     }
 
     suspend fun reindexNovel(novelUrl: String): Int = withContext(Dispatchers.IO) {
-        val rootContent = getReg(ROOT_METADATA_PATH) ?: return@withContext 0
-        val rootMeta = try {
-            json.decodeFromString<RootMetadata>(rootContent)
-        } catch (_: Exception) {
-            return@withContext 0
-        }
+        val novelsUri = storRepo.relativeToUri(ROOT_NOVELS_DIR) ?: return@withContext 0
+        val novelFolders = storRepo.listChildren(novelsUri).filter { it.isDirectory }
+        var totalSynced = 0
 
-        var novelEntry: RootNovelEntry? = null
-        for (entry in rootMeta.novels) {
-            if (entry.url == novelUrl) {
-                novelEntry = entry
-                break
+        for (folder in novelFolders) {
+            val manifest = readManifest("$ROOT_NOVELS_DIR/${folder.name}/$MANIFEST_NAME") ?: continue
+            if (manifest.url == novelUrl) {
+                totalSynced += syncManifestToDb(manifest)
             }
         }
-        if (novelEntry == null) return@withContext 0
+        totalSynced
+    }
 
-        val novelContent = getReg("${novelEntry.file}/metadata.json") ?: return@withContext 0
-        val novelMeta = try {
-            json.decodeFromString<NovelMetadata>(novelContent)
-        } catch (_: Exception) {
-            return@withContext 0
-        }
-
-        val downloads = mutableListOf<DownloadEntity>()
-        for (ch in novelMeta.chapters) {
-            if (ch.url.isBlank()) continue
-            downloads.add(
+    private suspend fun syncManifestToDb(manifest: NovelMetadata): Int {
+        if (manifest.url.isBlank()) return 0
+        val entities = manifest.chapters
+            .filter { it.url.isNotBlank() }
+            .distinctBy { it.url }
+            .map { ch ->
                 DownloadEntity(
                     id = 0,
-                    novelUrl = novelUrl,
+                    novelUrl = manifest.url,
                     chapterUrl = ch.url,
-                    fileLocation = ch.loc,
+                    fileLocation = ch.loc.trimStart('/'),
                     chapterIndex = ch.index,
-                    chapterTitle = if (ch.title.isNotBlank()) ch.title else "Chapter ${ch.index}",
-                    scanlationSource = ch.source,
-                    novelTitle = novelMeta.name,
-                    isCache = false
+                    chapterTitle = ch.title.ifBlank { "Chapter ${ch.index}" },
+                    scanlationSource = ch.source.ifBlank { "Not Provided" },
+                    novelTitle = manifest.name,
+                    isCache = false,
+                    expirationTime = null
                 )
-            )
+            }
+
+        if (entities.isNotEmpty()) {
+            downloadDao.upsertDownloadsByUrl(manifest.url, entities)
+        }
+        return entities.size
+    }
+
+    private suspend fun readManifest(path: String): NovelMetadata? {
+        val content = getReg(path) ?: return null
+        return try {
+            PrettyIndexJson.decodeFromString<NovelMetadata>(content)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun readFirstLineGzip(uri: android.net.Uri): String? {
+        val stream = storRepo.openInputStream(uri) ?: return null
+        return try {
+            stream.use { raw ->
+                GZIPInputStream(raw).bufferedReader(Charsets.UTF_8).use { it.readLine() }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun stampHeaderIntoFile(fileInfo: StorageFileInfo, header: ChapterFileHeader) {
+        val stream = storRepo.openInputStream(fileInfo.uri) ?: return
+        val content = try {
+            stream.use { raw ->
+                GZIPInputStream(raw).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }
+        } catch (_: Exception) {
+            return
         }
 
-        if (downloads.isNotEmpty()) {
-            downloadDao.upsertDownloads(downloads)
+        val updated = prependChapterHeader(content, header)
+        val byteOutput = ByteArrayOutputStream()
+        GZIPOutputStream(byteOutput).use { gz ->
+            gz.write(updated.toByteArray(Charsets.UTF_8))
         }
-        downloads.size
+        if (!storRepo.write(fileInfo.uri, byteOutput.toByteArray())) {
+            Log.w(TAG, "Failed to stamp header into ${fileInfo.name}")
+        }
+    }
+
+    private fun mostFrequent(values: List<String>): String? {
+        if (values.isEmpty()) return null
+        return values.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
     }
 }

@@ -6,7 +6,10 @@ import com.halovoid.bunori.api.core.crawler.CrawlerFactory
 import com.halovoid.bunori.api.core.network.interceptor.CloudflareBypassException
 import com.halovoid.bunori.data.db.entities.TaskEntity
 import com.halovoid.bunori.data.handlers.utility.parsedMetadata
+import com.halovoid.bunori.data.indexing.ChapterFileHeader
 import com.halovoid.bunori.data.indexing.StorageIndexManager
+import com.halovoid.bunori.data.indexing.buildChapterFileName
+import com.halovoid.bunori.data.indexing.prependChapterHeader
 import com.halovoid.bunori.data.repository.ChapterRepository
 import com.halovoid.bunori.data.repository.DownloadRepository
 import com.halovoid.bunori.data.repository.NovelRepository
@@ -43,12 +46,12 @@ class ChapterHandler(
             it.isNotBlank() && it != "NotProvided" && it != "Not Provided"
         }
         val crawlerName = chapterSource
-            ?: metadata.crawlerName
-            ?: return JobResult.Failure(Exception("No Crawler Found"))
+            ?: metadata.crawlerName?.takeIf { it.isNotBlank() }
+            ?: return JobResult.Failure(Exception("No Crawler Found"), isRecoverable = false)
 
         val crawler = crawlerFactory.getCrawler(crawlerName)
             ?: metadata.crawlerName?.let { crawlerFactory.getCrawler(it) }
-            ?: return JobResult.Failure(Exception("No Crawler Found for name: $crawlerName"))
+            ?: return JobResult.Failure(Exception("Extension not installed: $crawlerName"), isRecoverable = false)
 
         val novel = novelRepository.getNovelByUrl(chapter.novelUrl)
         val novelTitle = novel?.title ?: "Novel"
@@ -71,19 +74,12 @@ class ChapterHandler(
                 }
 
                 if (!cachedContent.isNullOrBlank() && cachedContent.trim().length > 50) {
-                    val novelKey = crawler.getNovelKey(chapter.novelUrl)
-                    val fileName = "${chapter.index.toString().padStart(4, '0')}_${chapter.id}.html.gz"
-                    val relativeDir = "novels/$novelKey/chapters"
-
-                    val relativeLocation = "$relativeDir/$fileName"
-
-                    val targetDirUri = storageRepository.ensureDirectory(relativeDir) ?: return JobResult.Failure(Exception("Failed to ensure target directory $relativeDir"))
-                    storageRepository.createFile(
-                        parentUri = targetDirUri,
-                        name = fileName,
-                        mime = "application/gzip",
-                        data = cachedContent.gzip()
-                    ) ?: return JobResult.Failure(Exception("Failed to write cache file"))
+                    val relativeLocation = saveChapterFile(
+                        crawler = crawler,
+                        novelTitle = novelTitle,
+                        chapter = chapter,
+                        rawContent = cachedContent
+                    )
 
                     downloadRepository.saveDownload(
                         existingDownload.copy(
@@ -94,6 +90,18 @@ class ChapterHandler(
                         )
                     )
 
+                    try {
+                        storageIndexManager?.recordDownload(
+                            novelUrl = chapter.novelUrl,
+                            novelTitle = novelTitle,
+                            crawlerName = crawlerName,
+                            chapter = chapter,
+                            fileLocation = relativeLocation
+                        )
+                    } catch (ex: Exception) {
+                        Logger.e("ChapterHandler: Failed to record cache promotion in storage index", ex)
+                    }
+
                     android.util.Log.e("ChapterHandler", "Cache promotion SUCCESS: saved to $relativeLocation")
                     return JobResult.Success
                 }
@@ -103,7 +111,7 @@ class ChapterHandler(
         val targetUrl = task.url?.takeIf { it.isNotBlank() } ?: return JobResult.Failure(Exception("No valid URL found for chapter ${chapter.title}"))
 
         return try {
-            val fileLocation = loadAndSaveFile(targetUrl, crawler, chapter)
+            val fileLocation = loadAndSaveFile(targetUrl, crawler, chapter, novelTitle)
 
             downloadRepository.saveDownload(
                 Download(
@@ -145,7 +153,12 @@ class ChapterHandler(
         }
     }
 
-    suspend fun loadAndSaveFile(url: String, crawler: Crawler, chapter: Chapter): String {
+    suspend fun loadAndSaveFile(
+        url: String,
+        crawler: Crawler,
+        chapter: Chapter,
+        novelTitle: String = "Novel"
+    ): String {
         if (url.startsWith("novels/")) {
             return url
         }
@@ -158,26 +171,53 @@ class ChapterHandler(
             throw IllegalStateException("Content too short (${chapterContent.trim().length} chars) for chapter ${chapter.title}")
         }
 
+        return saveChapterFile(
+            crawler = crawler,
+            novelTitle = novelTitle,
+            chapter = chapter,
+            rawContent = chapterContent
+        )
+    }
+
+    private suspend fun saveChapterFile(
+        crawler: Crawler,
+        novelTitle: String,
+        chapter: Chapter,
+        rawContent: String
+    ): String {
         val novelKey = crawler.getNovelKey(chapter.novelUrl)
-        val fileName = "${chapter.index.toString().padStart(4, '0')}_${chapter.id}.html.gz"
+        val fileName = buildChapterFileName(chapter.index, chapter.url)
         val relativeDir = "novels/$novelKey/chapters"
+        val relativeLocation = "$relativeDir/$fileName"
 
-        val targetDirUri = storageRepository.ensureDirectory(relativeDir) ?: throw IllegalStateException("Failed to ensure directory : $relativeDir");
+        val targetDirUri = storageRepository.ensureDirectory(relativeDir)
+            ?: throw IllegalStateException("Failed to ensure directory : $relativeDir")
 
-        val escapedUrl = chapter.url.replace("\"", "\\\"")
-        val escapedNovelUrl = chapter.novelUrl.replace("\"", "\\\"")
-        val escapedSource = (chapter.scanlationSource.ifBlank { crawler.name }).replace("\"", "\\\"")
-        val metaHeader = "<!--bunori:{\"url\":\"$escapedUrl\",\"idx\":${chapter.index},\"novelUrl\":\"$escapedNovelUrl\",\"source\":\"$escapedSource\"}-->\n"
-        val contentWithHeader = metaHeader + chapterContent
+        val header = ChapterFileHeader(
+            novelUrl = chapter.novelUrl,
+            novelTitle = novelTitle,
+            url = chapter.url,
+            index = chapter.index,
+            title = chapter.title,
+            source = chapter.scanlationSource.ifBlank { crawler.name }
+        )
+        val bytes = prependChapterHeader(rawContent, header).gzip()
 
-        storageRepository.createFile(
-            parentUri = targetDirUri,
-            name = fileName,
-            mime = "application/gzip",
-            data = contentWithHeader.gzip()
-        ) ?: throw IllegalStateException("Failed to create file: $fileName")
+        val existingUri = storageRepository.relativeToUri(relativeLocation)
+        if (existingUri != null) {
+            if (!storageRepository.write(existingUri, bytes)) {
+                throw IllegalStateException("Failed to overwrite file: $fileName")
+            }
+        } else {
+            storageRepository.createFile(
+                parentUri = targetDirUri,
+                name = fileName,
+                mime = "application/gzip",
+                data = bytes
+            ) ?: throw IllegalStateException("Failed to create file: $fileName")
+        }
 
-        return "$relativeDir/$fileName"
+        return relativeLocation
     }
 }
 

@@ -3,6 +3,7 @@ package com.halovoid.bunori.ui.feature.settings
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.halovoid.bunori.BuildConfig
@@ -30,6 +31,9 @@ import com.halovoid.bunori.ui.feature.onboarding.UriUtils
 import com.halovoid.bunori.api.backup.BackupService
 import com.halovoid.bunori.api.backup.RestoreService
 import com.halovoid.bunori.data.indexing.StorageIndexManager
+import com.halovoid.bunori.data.scheduler.jobs.JobResult
+import com.halovoid.bunori.data.scheduler.jobs.MaintenanceActivity
+import com.halovoid.bunori.data.scheduler.jobs.MaintenanceScheduler
 import com.halovoid.bunori.data.scheduler.notification.IndexNotificationManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
@@ -74,21 +78,20 @@ class SettingsViewModel(
     private val _isInstalling = MutableStateFlow(false)
     private val _error = MutableStateFlow<String?>(null)
 
-    private val _isBackingUp = MutableStateFlow(false)
-    val isBackingUp: StateFlow<Boolean> = _isBackingUp.asStateFlow()
+    val currentMaintenance: StateFlow<MaintenanceActivity> = MaintenanceScheduler.currentActivity
 
-    private val _isRestoring = MutableStateFlow(false)
-    val isRestoring: StateFlow<Boolean> = _isRestoring.asStateFlow()
-
-    private val _isReindexing = MutableStateFlow(false)
-    val isReindexing: StateFlow<Boolean> = _isReindexing.asStateFlow()
-
-    private val _isDeepIndexing = MutableStateFlow(false)
-    val isDeepIndexing: StateFlow<Boolean> = _isDeepIndexing.asStateFlow()
-
-    private val _isCheckingIndex = MutableStateFlow(false)
-    val isCheckingIndex: StateFlow<Boolean> = _isCheckingIndex.asStateFlow()
-    val isGeneratingMetadata: StateFlow<Boolean> get() = _isCheckingIndex
+    private fun checkMaintenanceAvailable(): Boolean {
+        val active = MaintenanceScheduler.currentActivity.value
+        if (active != MaintenanceActivity.NONE) {
+            Toast.makeText(
+                getApplication(),
+                "Another operation is already running (${active.name.lowercase()})",
+                Toast.LENGTH_SHORT
+            ).show()
+            return false
+        }
+        return true
+    }
 
     private val indexNotificationManager = IndexNotificationManager(application)
 
@@ -499,27 +502,35 @@ class SettingsViewModel(
         backupChapters: Boolean = true,
         backupCovers: Boolean = true
     ) {
-        if (_isBackingUp.value) return
+        if (!checkMaintenanceAvailable()) return
         viewModelScope.launch {
-            _isBackingUp.value = true
             try {
-                withContext(Dispatchers.IO) {
-                    BackupService(getApplication()).handle()
+                val result = withContext(Dispatchers.IO) {
+                    BackupService(getApplication()).handle(
+                        backupDatabase = backupDatabase,
+                        backupChapters = backupChapters,
+                        backupCovers = backupCovers
+                    )
                 }
-                _backupMetadata.value = getLatestBackupMetadata(getApplication())
-                _backupEvents.emit(BackupEvent.BackupSuccess)
+                when (result) {
+                    is JobResult.Success -> {
+                        _backupMetadata.value = getLatestBackupMetadata(getApplication())
+                        _backupEvents.emit(BackupEvent.BackupSuccess)
+                    }
+                    is JobResult.Failure -> {
+                        _backupEvents.emit(BackupEvent.BackupFailure(result.error.message ?: "Unknown error"))
+                    }
+                    else -> Unit
+                }
             } catch (e: Exception) {
                 _backupEvents.emit(BackupEvent.BackupFailure(e.message ?: "Unknown error"))
-            } finally {
-                _isBackingUp.value = false
             }
         }
     }
 
     fun restoreBackup(uri: Uri) {
-        if (_isRestoring.value) return
+        if (!checkMaintenanceAvailable()) return
         viewModelScope.launch {
-            _isRestoring.value = true
             try {
                 val success = withContext(Dispatchers.IO) {
                     RestoreService(getApplication()).restoreBackup(uri)
@@ -532,16 +543,13 @@ class SettingsViewModel(
                 }
             } catch (e: Exception) {
                 _backupEvents.emit(BackupEvent.RestoreFailure("Error restoring backup: ${e.message}"))
-            } finally {
-                _isRestoring.value = false
             }
         }
     }
 
     fun triggerReindex() {
-        if (_isReindexing.value || _isDeepIndexing.value || _isCheckingIndex.value) return
+        if (!checkMaintenanceAvailable()) return
         viewModelScope.launch {
-            _isReindexing.value = true
             indexNotificationManager.showProgress(
                 title = "Reindexing Downloads",
                 message = "Scanning storage manifests...",
@@ -569,23 +577,21 @@ class SettingsViewModel(
                 indexNotificationManager.showCompletion("Reindex Failed", "Error: ${e.message}")
                 _backupEvents.emit(BackupEvent.BackupFailure("Reindex failed: ${e.message}"))
             } finally {
-                _isReindexing.value = false
                 indexNotificationManager.dismissProgress()
             }
         }
     }
 
     fun triggerForceRebuildIndex() {
-        if (_isReindexing.value || _isDeepIndexing.value || _isCheckingIndex.value) return
+        if (!checkMaintenanceAvailable()) return
         viewModelScope.launch {
-            _isDeepIndexing.value = true
             indexNotificationManager.showProgress(
                 title = "Rebuilding Storage Index",
                 message = "Scanning files and rebuilding manifests...",
                 isIndeterminate = true
             )
             try {
-                val (novels, chapters) = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     StorageIndexManager.getInstance(getApplication()).forceRebuildIndex { current, total, name ->
                         indexNotificationManager.showProgress(
                             title = "Rebuilding Storage Index",
@@ -595,14 +601,17 @@ class SettingsViewModel(
                         )
                     }
                 }
-                val msg = "Index rebuild complete: $novels novels, $chapters chapters indexed."
+                val msg = if (result.skipped > 0) {
+                    "Index rebuild complete: ${result.novels} novels, ${result.chapters} chapters indexed (${result.skipped} unresolved skipped)."
+                } else {
+                    "Index rebuild complete: ${result.novels} novels, ${result.chapters} chapters indexed."
+                }
                 indexNotificationManager.showCompletion("Index Rebuild Completed", msg)
                 _backupEvents.emit(BackupEvent.Message(msg))
             } catch (e: Exception) {
                 indexNotificationManager.showCompletion("Index Rebuild Failed", "Error: ${e.message}")
                 _backupEvents.emit(BackupEvent.BackupFailure("Index rebuild failed: ${e.message}"))
             } finally {
-                _isDeepIndexing.value = false
                 indexNotificationManager.dismissProgress()
             }
         }
@@ -611,9 +620,8 @@ class SettingsViewModel(
     fun triggerDeepIndex() = triggerForceRebuildIndex()
 
     fun triggerCheckIndex() {
-        if (_isReindexing.value || _isDeepIndexing.value || _isCheckingIndex.value) return
+        if (!checkMaintenanceAvailable()) return
         viewModelScope.launch {
-            _isCheckingIndex.value = true
             indexNotificationManager.showProgress(
                 title = "Checking Storage Index",
                 message = "Validating chapter files against manifests...",
@@ -637,7 +645,6 @@ class SettingsViewModel(
                 indexNotificationManager.showCompletion("Check Index Failed", "Error: ${e.message}")
                 _backupEvents.emit(BackupEvent.BackupFailure("Check index failed: ${e.message}"))
             } finally {
-                _isCheckingIndex.value = false
                 indexNotificationManager.dismissProgress()
             }
         }

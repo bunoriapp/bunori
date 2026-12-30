@@ -86,8 +86,9 @@ class BackupService(
                 }
             }
 
-            // 3. Create destination file on storage
-            val destUri = storRepo.createFile(backupDirUri, fileName, "application/octet-stream", ByteArray(0))
+            // 3. Reuse existing backup file (openOutputStream uses "wt" to truncate & overwrite) or create it
+            val destUri = storRepo.relativeToUri("backup/$fileName")
+                ?: storRepo.createFile(backupDirUri, fileName, "application/octet-stream", ByteArray(0))
                 ?: run {
                     notifManager.showCompletion("Backup Failed", "Failed to create backup file")
                     return@withContext JobResult.Failure(Exception("Failed to create backup file"))

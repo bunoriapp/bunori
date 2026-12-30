@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halovoid.bunori.data.repository.PreferenceRepository
+import com.halovoid.bunori.data.scheduler.jobs.MaintenanceActivity
 import com.halovoid.bunori.ui.core.components.AppDialog
 import com.halovoid.bunori.ui.core.components.AppTopBar
 import com.halovoid.bunori.ui.core.components.AsymptoticProgressRing
@@ -91,9 +92,8 @@ fun BackupSettingsScreen(
     val storageLocation = exportUri?.toString() ?: File(context.getExternalFilesDir(null) ?: context.filesDir, "backup").absolutePath
 
     val metadata by viewModel.backupMetadata.collectAsStateWithLifecycle()
-    val isBackingUp by viewModel.isBackingUp.collectAsStateWithLifecycle()
-    val isRestoring by viewModel.isRestoring.collectAsStateWithLifecycle()
-    val isOperating = isBackingUp || isRestoring
+    val currentMaintenance by viewModel.currentMaintenance.collectAsStateWithLifecycle()
+    val isBusy = currentMaintenance != MaintenanceActivity.NONE
 
     val backupFrequency by viewModel.backupFrequency.collectAsStateWithLifecycle()
     var activeDialog by remember { mutableStateOf<BackupDialogState?>(null) }
@@ -133,7 +133,7 @@ fun BackupSettingsScreen(
                 title = "Backup & Restore",
                 onBack = onBack,
                 actions = {
-                    if (isOperating) {
+                    if (isBusy) {
                         AsymptoticProgressRing(
                             modifier = Modifier.padding(end = 12.dp)
                         )
@@ -156,14 +156,14 @@ fun BackupSettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !isOperating) { activeDialog = BackupDialogState.CreateBackupSheet }
+                    .clickable { activeDialog = BackupDialogState.CreateBackupSheet }
                     .padding(horizontal = 24.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Backup,
                     contentDescription = null,
-                    tint = if (isOperating) SecondaryText.copy(alpha = 0.5f) else BrandAccent,
+                    tint = BrandAccent,
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(16.dp))
@@ -172,11 +172,11 @@ fun BackupSettingsScreen(
                         text = "Create Backup",
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.Medium,
-                        color = if (isOperating) SecondaryText else PrimaryText
+                        color = PrimaryText
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (isBackingUp) "Creating backup in progress..." else "Create a backup of your library and downloaded content",
+                        text = "Create a backup of your library and downloaded content",
                         style = MaterialTheme.typography.bodyMedium,
                         color = SecondaryText
                     )
@@ -188,14 +188,14 @@ fun BackupSettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !isOperating) { launchRestorePicker() }
+                    .clickable { launchRestorePicker() }
                     .padding(horizontal = 24.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Restore,
                     contentDescription = null,
-                    tint = if (isOperating) SecondaryText.copy(alpha = 0.5f) else BrandAccent,
+                    tint = BrandAccent,
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(16.dp))
@@ -204,11 +204,11 @@ fun BackupSettingsScreen(
                         text = "Restore Backup",
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.Medium,
-                        color = if (isOperating) SecondaryText else PrimaryText
+                        color = PrimaryText
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (isRestoring) "Restoring backup in progress..." else "Restore your library from an existing backup",
+                        text = "Restore your library from an existing backup",
                         style = MaterialTheme.typography.bodyMedium,
                         color = SecondaryText
                     )
@@ -309,6 +309,74 @@ fun BackupSettingsScreen(
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = storageLocation,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SecondaryText
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = BorderColor.copy(alpha = 0.2f), thickness = 0.5.dp)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            SectionHeader(text = "Storage & Indexing")
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { viewModel.triggerReindex() }
+                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = null,
+                    tint = BrandAccent,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Reindex Downloads",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = PrimaryText
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Sync downloads database from existing metadata manifests",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SecondaryText
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { viewModel.triggerCheckIndex() }
+                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CheckCircle,
+                    contentDescription = null,
+                    tint = BrandAccent,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Check Storage Index",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = PrimaryText
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Verify that all chapter files referenced in metadata exist on storage",
                         style = MaterialTheme.typography.bodyMedium,
                         color = SecondaryText
                     )

@@ -196,7 +196,7 @@ class RestoreService(
 
             // 6. Synchronize Room downloads table from metadata manifests
             report("Syncing database with restored downloads...")
-            StorageIndexManager.getInstance(context).reIndex { current, total, novelName ->
+            StorageIndexManager.getInstance(context).reIndex(bypassLock = true) { current, total, novelName ->
                 onProgress(currentEntry, totalEntries, "Restoring to DB: $novelName ($current/$total)")
                 notifManager.showProgress("Restoring Backup", "Restoring to DB: $novelName ($current/$total)", current = current, max = total)
             }

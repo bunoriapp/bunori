@@ -67,7 +67,6 @@ import com.halovoid.bunori.ui.feature.source.webview.WebViewActivity
 import com.halovoid.bunori.ui.feature.activity.components.DownloadRangeDialog
 import com.halovoid.bunori.domain.models.Novel
 import com.halovoid.bunori.ui.feature.novel.components.ChapterFilterSortSheet
-import com.halovoid.bunori.ui.feature.novel.components.JumpToChapterBottomSheet
 import com.halovoid.bunori.ui.feature.novel.components.NovelActionRow
 import com.halovoid.bunori.ui.feature.novel.components.NovelHeroSection
 import com.halovoid.bunori.ui.feature.novel.components.NovelMetadataTable
@@ -85,7 +84,6 @@ sealed interface NovelDialogState {
     data object DownloadRange : NovelDialogState
     data object FilterSheet : NovelDialogState
 //    data object SourceFilterSheet : NovelDialogState
-    data object JumpToChapter : NovelDialogState
     data class SimilarNovelsWarning(val similarNovels: List<Novel>) : NovelDialogState
 }
 
@@ -360,7 +358,6 @@ fun NovelScreen(
                     showTitle = showTitleInTopBar,
                     isActivityRunning = activeBatch != null,
                     onBack = onBack,
-                    onJumpToChapterClick = { activeDialog = NovelDialogState.JumpToChapter },
                     onFilterClick = { activeDialog = NovelDialogState.FilterSheet },
                     isFilterActive = isFilterActive || isSortModified,
                     onSourceFilterClick = { },
@@ -435,25 +432,6 @@ fun NovelScreen(
                         onDismiss = { activeDialog = null }
                     )
                 }*/
-                is NovelDialogState.JumpToChapter -> {
-                    JumpToChapterBottomSheet(
-                        chapters = chapters,
-                        onChapterClick = { chapter ->
-                            ReadingPlaylistHolder.setPlaylist(currentNovel.url, chapters.map { ch -> ch.id })
-                            onChapterClick(currentNovel.url, chapter.id)
-                        },
-                        onScrollToChapter = { chapter ->
-                            val headerItemCount = 6
-                            val chapterIndexInList = chapters.indexOf(chapter)
-                            if (chapterIndexInList >= 0) {
-                                coroutineScope.launch {
-                                    listState.animateScrollToItem(headerItemCount + chapterIndexInList)
-                                }
-                            }
-                        },
-                        onDismiss = { activeDialog = null }
-                    )
-                }
                 is NovelDialogState.SimilarNovelsWarning -> {
                     SimilarNovelsBottomSheet(
                         similarNovels = dialog.similarNovels,

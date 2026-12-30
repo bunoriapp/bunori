@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.0.5] - 2026-12-30
+
+### Highlights
+- Indexing support and new filesystem
+- New UI for multisource chapters
+- New Bookmark feature
+
+### Major Fixes
+- Fixed network call issues that did not properly work with api based extensions
+- Fixed backup not being overwritten when creating new backups
+
+### Added
+- All novels are now indexed in directory allowing for easy recovery of downloaded chapter even in case of app deletion or in app data loss
+- New UI for multisource chapter handling
+- New Bookmark feature
+
+### Improvements
+- Rewrote some parts of storage code to optimise for data retrieval operations
+
+### Known Issues
+- Trying to perform operations on novels without proper extension installed can lead to app crashes
+
 ## [2.0.4] - 2026-09-26
 
 ### Highlights

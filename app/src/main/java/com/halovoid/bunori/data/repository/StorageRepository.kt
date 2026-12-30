@@ -76,6 +76,7 @@ interface StorageRepository {
     suspend fun createFile(parentUri: Uri, name: String, mime: String, data: ByteArray): Uri?;
     suspend fun relativeToUri(path: String): Uri?;
     suspend fun ensureDirectory(relativePath: String): Uri?
+    suspend fun listChildren(uri: Uri?): List<StorageFileInfo>;
     suspend fun tree(path: Uri?): StorageTree?
     fun getCacheDir(): File;
     companion object {
@@ -297,6 +298,46 @@ class StorageRepositoryImpl private constructor(
                 return@withContext null
             }
         }
+
+    @SuppressLint("Range")
+    override suspend fun listChildren(uri: Uri?): List<StorageFileInfo> = withContext(Dispatchers.IO) {
+        if (uri == null) return@withContext emptyList()
+        val resolver = context.contentResolver
+        val result = mutableListOf<StorageFileInfo>()
+        try {
+            val docId = DocumentsContract.getDocumentId(uri)
+            val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId)
+            resolver.query(
+                childUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null, null, null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getString(0) ?: continue
+                    val childName = cursor.getString(1) ?: continue
+                    val size = if (cursor.isNull(2)) 0L else cursor.getLong(2)
+                    val mime = cursor.getString(3)
+                    val itemUri = DocumentsContract.buildDocumentUriUsingTree(uri, id)
+                    result.add(
+                        StorageFileInfo(
+                            name = childName,
+                            uri = itemUri,
+                            size = size,
+                            isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            return@withContext emptyList()
+        }
+        result
+    }
 
     @SuppressLint("Range")
     override suspend fun tree(path: Uri?): StorageTree? = withContext(Dispatchers.IO) {

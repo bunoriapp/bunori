@@ -2,6 +2,7 @@ package com.halovoid.bunori.data.db.dao
 
 import androidx.room.Dao
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import com.halovoid.bunori.data.db.entities.DownloadEntity
 import com.halovoid.bunori.domain.models.DownloadedNovelSummary
@@ -39,6 +40,21 @@ interface DownloadDao {
 
     @Query("DELETE FROM downloads WHERE isCache = 1 AND expirationTime IS NOT NULL AND expirationTime < :currentTime")
     suspend fun deleteExpiredCache(currentTime: Long)
+
+    @Query("SELECT * FROM downloads WHERE novelUrl = :novelUrl")
+    suspend fun getAllDownloadsForNovelIncludingCache(novelUrl: String): List<DownloadEntity>
+
+    @Transaction
+    suspend fun upsertDownloadsByUrl(novelUrl: String, downloads: List<DownloadEntity>) {
+        if (downloads.isEmpty()) return
+        val existingByChapterUrl = getAllDownloadsForNovelIncludingCache(novelUrl)
+            .associateBy { it.chapterUrl }
+        val resolved = downloads.map { entity ->
+            val existing = existingByChapterUrl[entity.chapterUrl]
+            if (existing != null) entity.copy(id = existing.id) else entity
+        }
+        upsertDownloads(resolved)
+    }
 
     @Upsert
     suspend fun upsertDownload(download: DownloadEntity): Long

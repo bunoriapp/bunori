@@ -3,6 +3,8 @@ package com.halovoid.bunori.ui.feature.novel
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
+import com.halovoid.bunori.api.core.crawler.CrawlerFactory
 import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.application
@@ -484,10 +486,14 @@ class NovelViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val selectedIds = _selectedChapterIds.value
             val toDelete = chapters.value.filter { selectedIds.contains(it.id) }
+            val indexManager = StorageIndexManager.getInstance(getApplication())
             toDelete.forEach { chapter ->
                 val download = downloadRepository.getDownload(chapter.novelUrl, chapter.url)
                 if (download != null) {
                     downloadRepository.deleteDownload(chapter.novelUrl, chapter.url)
+                    if (!download.isCache) {
+                        indexManager.removeDownload(download.fileLocation, chapter.url)
+                    }
                 }
             }
             clearSelection()
@@ -529,6 +535,14 @@ class NovelViewModel(
     }
 
     fun fetchNovelMetadata(novel: Novel) {
+        if (CrawlerFactory.getCrawler(novel.crawlerName) == null) {
+            Toast.makeText(
+                getApplication(),
+                "Extension not installed: ${novel.crawlerName}",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val batch = jobFactory.createMetadataBatch(novel)
             val task = jobFactory.createMetadataTask(batch.id, novel)
@@ -562,6 +576,10 @@ class NovelViewModel(
             val download = downloadRepository.getDownload(chapter.novelUrl, chapter.url)
             if (download != null) {
                 downloadRepository.deleteDownload(chapter.novelUrl, chapter.url)
+                if (!download.isCache) {
+                    StorageIndexManager.getInstance(getApplication())
+                        .removeDownload(download.fileLocation, chapter.url)
+                }
             }
         }
     }
@@ -571,6 +589,10 @@ class NovelViewModel(
             val download = downloadRepository.getDownload(chapter.novelUrl, chapter.url)
             if (download != null) {
                 downloadRepository.deleteDownload(chapter.novelUrl, chapter.url)
+                if (!download.isCache) {
+                    StorageIndexManager.getInstance(getApplication())
+                        .removeDownload(download.fileLocation, chapter.url)
+                }
             }
             val batch = jobFactory.createChapterBatch(novel, chapter)
             val tasks = jobFactory.createChapterTasks(batch.id, novel.crawlerName, listOf(chapter), batch.priority)
